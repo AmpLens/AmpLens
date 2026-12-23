@@ -3,6 +3,7 @@ import os, sys
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 import threading
+from unittest.mock import patch
 import sympy as sp
 import ampzip_engine as E
 from ampzip.search.gbfs import simplify
@@ -24,6 +25,56 @@ def test_reasons():
     assert simplify(X, 4, max_apps=10**6, should_stop=ev.is_set)["stop_reason"] == "cancelled"
     r = simplify(MONO, 4, max_apps=10**6)
     assert r["stop_reason"] in ("frontier_empty", "budget"), r["stop_reason"]
+
+
+def test_cancel_before_first_batch():
+    cancel = threading.Event()
+
+    def progress(apps, expanded, best):
+        if expanded:
+            cancel.set()
+
+    result = simplify(X, 4, threads=4, progress_cb=progress, should_stop=cancel.is_set)
+    assert result["stopped"] and result["stop_reason"] == "cancelled", result
+    assert result["apps"] == 0
+
+    cancel.clear()
+    result = simplify(X, 4, threads=4, batch_chunk=1, max_apps=1,
+                      progress_cb=lambda apps, expanded, best: cancel.set() if apps else None,
+                      should_stop=cancel.is_set)
+    assert not result["stopped"] and result["stop_reason"] == "budget", result
+
+
+def test_single_cancel_request():
+    for threads in (1, 4):
+        moves = 0
+        requests = iter([True])
+
+        def progress(apps, expanded, best):
+            nonlocal moves
+            moves = apps
+
+        def stop():
+            return moves == 1 and next(requests, False)
+
+        result = simplify(X, 4, threads=threads, max_apps=100,
+                          progress_cb=progress, should_stop=stop)
+        assert result["stopped"] and result["stop_reason"] == "cancelled"
+        assert result["apps"] == 1, result
+
+
+def test_time_limit_during_first_expansion():
+    for threads in (1, 4):
+        now = 0.0
+
+        def progress(apps, expanded, best):
+            nonlocal now
+            now = 2.0
+
+        with patch("ampzip.search.gbfs.time.perf_counter", lambda: now):
+            result = simplify(X, 4, threads=threads, max_seconds=1, progress_cb=progress)
+        assert result["stop_reason"] == "time", result
+        assert result["apps"] == 0
 
 
 def test_skip_counters_and_thread_independence():
@@ -62,7 +113,8 @@ def test_target_criteria():
 
 
 def main():
-    for fn in (test_reasons, test_skip_counters_and_thread_independence,
+    for fn in (test_reasons, test_cancel_before_first_batch, test_single_cancel_request,
+               test_time_limit_during_first_expansion, test_skip_counters_and_thread_independence,
                test_backend_timed_out_matches_reason, test_target_criteria):
         fn()
         print(f"  ok {fn.__name__}")

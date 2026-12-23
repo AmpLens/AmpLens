@@ -415,7 +415,8 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
         patience_hit = _ck["patience_hit"]
     _seg["best_h_start"] = list(best_h) if isinstance(best_h, tuple) else best_h
 
-    stopped = False   # set when `should_stop()` cuts the search (cooperative cancel)
+    stopped = False
+    timed_out = False
     skips = dict.fromkeys(_SKIP_KINDS, 0)   # moves the engine rejected, by cause
 
     parallel = threads > 1 and _HAS_PARALLEL_EXPAND
@@ -447,6 +448,7 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
 
         Sequential mode stays lazy. Nothing past the caller's break is computed.
         """
+        nonlocal stopped, timed_out
         if not parallel:
             for mv in legal_moves(node, n):
                 sq, i, j, ts, ident, params = mv
@@ -470,10 +472,12 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
             # The deadline and cancellation are re-checked here so a cut costs at most one more
             # batch. The caller's per-child checks below still decide when the expansion ends.
             if max_seconds is not None and time.perf_counter() - t_start > max_seconds:
+                timed_out = True
                 return
             if progress_cb is not None:
                 progress_cb(apps, expanded, best_h)
             if should_stop is not None and should_stop():
+                stopped = apps < max_apps
                 return
             if _HAS_CODED_SLICE:
                 batch = node.apply_slice_coded(ml, c0, chunk, n, max_terms, threads)
@@ -499,8 +503,9 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
                 child, ck, fbc, raw_bc, nterms = rec
                 yield ml, c0 + k, child, ck, (fbc, raw_bc, nterms)
 
-    while frontier and apps < max_apps and not goal:
+    while frontier and apps < max_apps and not goal and not stopped and not timed_out:
         if max_seconds is not None and time.perf_counter() - t_start > max_seconds:
+            timed_out = True
             break
         # Convergence early stop. The search has no lower bound on the reachable count, so it
         # cannot know it has hit the minimum, and without a goal it burns the whole budget long
@@ -536,6 +541,7 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
             # move applications and should remain lightweight. On stopping, the children
             # found so far are retained and the search returns its best candidate.
             if max_seconds is not None and time.perf_counter() - t_start > max_seconds:
+                timed_out = True
                 break
             if progress_cb is not None:
                 progress_cb(apps, expanded, best_h)
@@ -640,10 +646,10 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
         reason = "patience"
     elif apps >= max_apps:
         reason = "budget"
-    elif not frontier:
-        reason = "frontier_empty"
-    else:
+    elif timed_out:
         reason = "time"
+    else:
+        reason = "frontier_empty"
     if checkpoint_path is not None:
         _seg.update(apps_end=apps, expanded_end=expanded, stop_reason=reason,
                     ended_at=_CKPT._now(), wall_s=time.perf_counter() - t_start,
