@@ -307,12 +307,8 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
     # value_fn gives floats. Only the packed form can be checkpointed exactly.
     packed_priority = objective_fn is None and value_fn is None and value_batch_fn is None
     priority_format = "packed" if packed_priority else ("f64" if (value_fn is not None or value_batch_fn is not None) else "tuple")
-    visited = {root_key}
-    # The frontier stores keys. A discovered child's `Expr` is dropped once its priority is
-    # known, and rebuilt only if the node is ever popped for expansion. At 6pt the two counts
-    # are orders of magnitude apart, a measured run discovering 2.4M children and popping
-    # 104, so retaining a handle per discovered child was the largest consumer of memory
-    # left after the keys became digests.
+    # Custom scorers need the expressions after we finish expanding the node.
+    keep_children = value_fn is not None or value_batch_fn is not None
     frontier = [(order(root), 0, root_key)]
     counter = 1
     apps = expanded = 0
@@ -323,8 +319,8 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
     # so initialization does not overwrite the restored values.
     _ck = None
     if resume_from is not None:
-        _ck, parent, move_into, visited, _depth_unused, frontier = _CKPT.load(resume_from)
-        del _depth_unused
+        _ck, parent, move_into, visited, depth, frontier = _CKPT.load(resume_from)
+        del visited, depth
         if _ck["root_str"] != root_str or _ck["n"] != n:
             raise ValueError("gbfs resume: checkpoint is for a different problem")
         counter, apps, expanded = _ck["counter"], _ck["apps"], _ck["expanded"]
@@ -530,7 +526,7 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
         while parent[_k] is not None:
             _k = parent[_k]
             d += 1
-        new_children = []                        # (ck, child, objective) discovered this expansion
+        new_children = []
         for mv_src, mv_key, child, ck, pre in children_of(node):
             if apps >= max_apps:
                 break
@@ -547,11 +543,9 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
                 stopped = True
                 break
             apps += 1
-            # `ck` is the 16-byte dedup key of `node_key`. The canonical string it digests
-            # was never built on this side.
-            if ck in visited:
+            # Every node we have seen has an entry in parent, including the root.
+            if ck in parent:
                 continue
-            visited.add(ck)
             parent[ck] = key
             if mv_src is None:
                 move_into[ck] = _pack_move(*mv_key)
@@ -562,7 +556,7 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
             # `heuristic` is exactly `(factored_bracket_count, num_terms)`. A custom
             # objective_fn is still called here, on this thread.
             bk = (pre[0], pre[2]) if (pre is not None and objective_fn is None) else objective(child)
-            new_children.append((ck, child, bk))
+            new_children.append((ck, child if keep_children else None, bk))
             # The raw-unit goal of target-relative scoring. `goal_brackets` is compared against
             # the objective, the factored count, so with a raw target it can fire while the raw
             # count is still above the target. `goal_raw_brackets` compares like with like on
@@ -610,8 +604,6 @@ def simplify(start, n: int, max_apps: int = 3000, goal_brackets=None, max_second
             for (ck, _child, _bk), v in zip(new_children, vals):
                 heapq.heappush(frontier, (v, counter, ck))
                 counter += 1
-        # Every child handle discovered by this expansion dies here. Only `best` and
-        # `best_raw` keep a live reference past it.
         new_children = None
 
     # Reconstruct the derivation from the root to the best node along the first-discovery

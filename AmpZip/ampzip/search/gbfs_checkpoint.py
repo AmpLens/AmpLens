@@ -1,12 +1,7 @@
-"""Save and restore the full interior state of a `gbfs.simplify` run.
+"""Save a GBFS search and resume it from a checkpoint.
 
-The interior of a long run is a few hundred million dict entries. Pickling those dicts is
-slow and allocates a second copy while dumping, which a run whose whole problem is memory
-cannot afford. So the state goes out as flat binary sections written straight from the live
-containers and comes back by rebuilding them in one pass.
-
-The three per-node containers (`visited`, `parent`, `move_into`) share one key set and one
-insertion order, so they serialise as a single fixed-size record per node (version 2):
+Each node record stores the key, the parent key and the move that led to it.
+The records follow the order in which the search found the nodes.
 
     NODES     n_nodes x (key 16 | parent_key 16 | packed_move u64, or u64 lo | u64 hi)
     FRONTIER  n_frontier x (priority u64 | u64 lo,hi | float64 , counter int64 | key 16)
@@ -56,6 +51,7 @@ _ZERO16 = b"\x00" * 16
 _MOVE_LAYOUT = 2
 _PRIORITY_SHIFT = 32
 _U64 = 1 << 64
+_RECORDS_PER_BLOCK = 65536
 
 
 def new_segment(**kw):
@@ -215,6 +211,19 @@ def formats(header):
     return header, node, frontier
 
 
+def _records(stream, count, record, section):
+    """Read a block at a time so large searches can resume with less memory."""
+    if count < 0:
+        raise ValueError(f"{stream.name}: negative record count in {section}")
+    while count > 0:
+        n = min(count, _RECORDS_PER_BLOCK)
+        block = stream.read(n * record.size)
+        if len(block) != n * record.size:
+            raise ValueError(f"{stream.name}: truncated {section} section")
+        yield from record.iter_unpack(block)
+        count -= n
+
+
 def load(path):
     """Rebuild the containers written by `save`, version 1 or 2. Returns
     (header, parent, move_into, visited, depth, frontier). `depth` is None unless a v1 file
@@ -229,16 +238,16 @@ def load(path):
         wide_move = node_s.size == 48
 
         parent, move_into, visited = {}, {}, set()
-        blob = f.read(n_nodes * node_s.size)
-        if len(blob) != n_nodes * node_s.size:
-            raise ValueError(f"{path}: truncated NODES section")
-        for rec in node_s.iter_unpack(blob):
+        last_parent = None
+        for rec in _records(f, n_nodes, node_s, "NODES"):
             k, pk = rec[0], rec[1]
             mv = (rec[2] | (rec[3] << 64)) if wide_move else rec[2]
-            parent[k] = None if pk == _ZERO16 else pk
-            move_into[k] = None if parent[k] is None else mv
+            # Siblings appear together in the file and can share one copy of the parent key.
+            if pk != last_parent:
+                last_parent = None if pk == _ZERO16 else pk
+            parent[k] = last_parent
+            move_into[k] = None if last_parent is None else mv
             visited.add(k)
-        del blob
 
         depth = None
         if header.get("has_depth"):
@@ -247,14 +256,10 @@ def load(path):
             del db
 
         frontier = []
-        fb = f.read(n_frontier * front_s.size)
-        if len(fb) != n_frontier * front_s.size:
-            raise ValueError(f"{path}: truncated FRONTIER section")
         fmt = header["priority_format"]
-        for rec in front_s.iter_unpack(fb):
+        for rec in _records(f, n_frontier, front_s, "FRONTIER"):
             if fmt == "u128":
                 frontier.append((rec[0] | (rec[1] << 64), rec[2], rec[3]))
             else:
                 frontier.append((rec[0], rec[1], rec[2]))
-        del fb
     return header, parent, move_into, visited, depth, frontier
