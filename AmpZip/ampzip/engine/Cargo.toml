@@ -1,6 +1,6 @@
 [package]
 name = "ampzip_engine"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Spinor-helicity move-execution engine for AmpZip (PyO3)"
 

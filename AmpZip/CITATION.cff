@@ -3,7 +3,7 @@ message: "If you use AmpZip or any scientific part of its code in your research,
 title: "AmpZip"
 abstract: "Training-free simplification of massless spinor-helicity amplitudes by greedy best-first search."
 type: software
-version: 1.0.0
+version: 1.0.1
 license: MIT
 authors:
   - family-names: Fei
